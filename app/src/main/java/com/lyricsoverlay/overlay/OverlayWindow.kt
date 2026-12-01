@@ -16,6 +16,10 @@ interface OverlayInteractions {
     fun onClickThroughClicked()
     fun onCloseClicked()
     fun onWindowSizeChanged()
+    /** A tap (no drag) on the window body: reveals/hides the controls in MINIMAL and COMPACT mode. */
+    fun onTapped()
+    /** The auto-hide timer for revealed controls ran out. */
+    fun onControlsTimeout()
 }
 
 /**
@@ -34,6 +38,8 @@ interface OverlayWindowHost {
     fun apply(settings: OverlaySettings, minimized: Boolean): Boolean
     fun showContent(content: OverlayContent): Boolean
     fun moveTo(x: Int, y: Int): Boolean
+    /** Shows/hides the control buttons in MINIMAL and COMPACT mode (FULL always shows them when interactive). */
+    fun setControlsVisible(visible: Boolean): Boolean
     fun windowSize(): WindowSize
 }
 
@@ -43,10 +49,8 @@ object OverlayWindowParams {
     const val WINDOW_TYPE = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
     /**
-     * Since Android 12, touches that pass through a TYPE_APPLICATION_OVERLAY window with FLAG_NOT_TOUCHABLE are only
-     * delivered to the app below if the window's alpha is at most this value (InputManager's maximum obscuring
-     * opacity, currently 0.8). So click-through mode caps the window alpha here; otherwise the system would drop the
-     * touches and the game underneath would not react.
+     * Android's documented default for InputManager.getMaximumObscuringOpacityForTouch(). The real value is read at
+     * runtime (SystemObscuringOpacity); this constant is only the fallback if it cannot be read.
      */
     const val MAX_TOUCH_THROUGH_ALPHA = 0.8f
 
@@ -59,5 +63,13 @@ object OverlayWindowParams {
         return f
     }
 
-    fun windowAlpha(clickThrough: Boolean): Float = if (clickThrough) MAX_TOUCH_THROUGH_ALPHA else 1f
+    /** Window alpha for the given system limit (default: Android's documented 0.8); see [OverlayOpacity]. */
+    fun windowAlpha(
+        clickThrough: Boolean,
+        systemMax: Float = OverlayOpacity.DEFAULT_SYSTEM_MAX,
+        windows: Int = 1,
+    ): Float = OverlayOpacity.compute(100, clickThrough, systemMax, windows).windowAlpha
+
+    /** This app only ever has one overlay window (the service is a singleton and refuses a second one). */
+    const val OVERLAY_WINDOWS_PER_APP = 1
 }

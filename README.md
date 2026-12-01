@@ -1,21 +1,77 @@
-# Lyrics Overlay – Android (Phase 3: floating lyrics window)
+# Lyrics Overlay – Android (Phase 3.1: non-blocking overlay & UX polish)
 
-Version 0.3.0-phase3. Phases 1 and 2 (MediaSession detection, LRCLIB lyrics engine, sync) are kept unchanged; Phase 3
-adds a real floating window above other apps, a foreground service that owns it, and an overlay settings section.
+Version 0.3.1-phase3.1. Phases 1-3 are kept (Spotify detection, LRCLIB lyrics engine, synced lyrics, floating window,
+foreground service, settings). Phase 3.1 makes the floating lyrics usable while playing mobile games: reliable
+click-through that respects Android's touch protection, three display modes (Minimal is the default), position presets
+with safe margins, and fewer window updates. Phase 4 is NOT started.
 
 ## VERIFICATION STATUS (read first)
-- **Phase 3 is NOT complete.** It is complete only when (1) CI shows green for "Unit tests" and "Build debug APK" and
-  (2) the floating window has been tried on a real phone. **Neither has happened.** The environment that produced this
-  update has no Gradle, Kotlin compiler, Android SDK or network, so no test was run, no APK was built and the window
-  was never drawn on any screen. The new code may contain compile errors; the first CI run will show.
-- Phase 1 and 2 were reported by the user as tested on a real device (the Phase 2.2 retry/duration changes included, as
-  far as I know). I did not verify that myself.
-- Tests: **421 @Test methods in 28 classes**: the 268 of Phase 2.2 are kept untouched, 153 are new (overlay package:
-  `OverlayControllerTest` 56, `OverlayContentTest` 33, `OverlayGeometryTest` 17, `OverlayPresenterTest` 14,
-  `OverlayStaticChecksTest` 13, `OverlaySettingsTest` 12, `OverlayPermissionTest` 8). Results: **none (never executed)**.
-- The overlay tests run on the JVM against a fake window. They prove the rules (no duplicate window, drag clamping,
-  persistence, click-through flags, state updates, cleanup, revocation handling). They are NOT proof that Android shows
-  or hides a window, that touches pass through, or that the service survives in the background.
+- **Nothing in Phase 3.1 has been compiled, unit-tested, built or tried on a phone.** The environment that produced
+  this update has no Gradle, Kotlin compiler, Android SDK or network. The new code may contain compile errors; the first
+  CI run will show. **No touchscreen test (joystick, buttons, swipes, multi-touch) was performed**, so none of those
+  claims is verified. They are goals that need the manual test below.
+- You reported that Phases 1-3 were tested on a real device. I did not verify that myself.
+- Tests: **551 @Test methods in 33 classes**: the 421 of Phase 3 are kept (a few were edited only because the
+  `compact` setting became a display mode, see below), 130 are new (`OverlayGameplayControllerTest` 46,
+  `OverlayOpacityTest` 32, `OverlayModesAndPositionTest` 31, `OverlayPhase31StaticChecksTest` 13,
+  `OverlayContentFullModeTest` 8). Results: **none (never executed)**.
+- The overlay tests run on the JVM against a fake window. They prove rules and arithmetic (flags, window-alpha limit,
+  restoration, presets, margins, no automatic movement). They do NOT prove that Android passes touches to a game.
+
+## Phase 3.1 changes
+1. **Click-through (touch pass-through)**: `FLAG_NOT_TOUCHABLE` + `FLAG_NOT_FOCUSABLE` + `FLAG_NOT_TOUCH_MODAL`; the window
+   only covers its content (never full screen), so touches outside it always reach the game, and in click-through mode
+   none of its area takes touches.
+2. **Android 12+ untrusted-touch protection** (checked on developer.android.com / AOSP docs, 2026-12-01): touches only pass
+   through an application-overlay window if the combined obscuring opacity of this app's overlay windows in the touch path
+   is at most `InputManager.getMaximumObscuringOpacityForTouch()` (0.8 by default; API 31+). The opacity that counts is the
+   WINDOW alpha (`LayoutParams.alpha`), not view alpha. For several windows the system combines
+   `1 - (1-a1)(1-a2)...(1-an)`. Implementation (`OverlayOpacity`):
+   - the real limit is read at runtime (`SystemObscuringOpacity`); fallback 0.8 if it cannot be read; Android 11 and older
+     have no such protection (limit 1);
+   - window alpha = largest value that keeps the combined opacity of all this app's windows under the limit, rounded down
+     with a 0.01 safety margin (0.79 for the default limit); `OVERLAY_WINDOWS_PER_APP` is 1 (the service refuses a second
+     window) but the math covers N windows;
+   - the panel background is made more opaque to compensate, so the effective background is `min(your setting, limit)`;
+     text is also scaled by the window alpha, so it gets a stronger shadow in click-through mode;
+   - if a device's limit would leave the window too faint to read (< 35%), click-through is refused instead of making the
+     lyrics unreadable, with a message;
+   - nothing disables or bypasses the system protection.
+   The settings screen explains the limit, shows the system maximum, the alpha used, and your requested vs effective opacity.
+3. **Never trapped in click-through**: ways back to interactive mode: the switch in the app, the notification button
+   "Make interactive" (Android 13+: only if notifications are allowed; the settings screen warns when they are blocked),
+   and "Close" in the notification. Switching it off restores the previous window state (minimized or expanded, revealed
+   controls). A fresh start after a restart also offers the same ways out.
+4. **Display modes** (setting `mode`, replaces the Phase 3 `compact` switch): **Minimal** (default, recommended for games):
+   current line only, smallest window, no stroke, tight padding. **Compact**: previous / current / next line plus one small
+   "title · artist" line. **Full**: title, artist, two lines before and after, and the buttons. In Minimal and Compact the
+   buttons are hidden; tap the window (no drag) to show them for 5 seconds. Show previous/next switches still apply.
+   Migration: if you saved settings in Phase 3, compact -> Minimal, otherwise Full; a fresh install gets Minimal.
+5. **Position**: remembered; "Reset position"; presets Top / Bottom / Left / Right (one-time moves; you can still drag);
+   an 8 dp margin and the system bars / display cutout are kept clear (`getInsetsIgnoringVisibility`, with a fallback to the
+   system bar sizes); the window never leaves that area. It never moves by itself, except to stay inside the area after a
+   rotation or if its own size grows.
+6. **Readability**: independent text size and background opacity, shadowed text, 150-220 ms slide/fade on a hardware layer
+   (skipped under memory pressure).
+7. **Performance**: no polling (the presenter sleeps until the next line); WindowManager is updated only when position, width,
+   flags or alpha really change; a lyric change only updates the text views whose text changed; line counts are constant so the
+   window does not resize while lyrics advance; settings events are conflated (max ~20 applies/s) so dragging a slider does
+   not flood WindowManager; the notification is only refreshed when click-through changes. Still no second MediaSession
+   listener and no API request from the overlay.
+
+## Manual game test for Phase 3.1 (NOT done; needs a real phone and a real game)
+Use a game with a virtual joystick and buttons, Spotify playing, Minimal mode, click-through ON.
+1. Joystick: hold and move it with a finger through the area where the lyrics window is. It must follow your finger.
+2. Buttons: tap the game's buttons underneath and next to the window.
+3. Swipes: drag/swipe across the window's area (camera look, scrolling).
+4. Multi-touch: joystick with one thumb while tapping buttons with the other, once outside and once under the window.
+5. Return to interactive mode: pull the notification shade, tap "Make interactive"; also try the in-app switch. Then drag
+   the window, tap it (Minimal: buttons appear), minimize, close.
+6. Lyrics stay in sync: pause, resume, seek, skip song; the window keeps showing the right line.
+7. Look in logcat for `Untrusted touch due to occlusion by com.lyricsoverlay`: if it appears, Android blocked touches
+   (the alpha limit was not respected on that device); then send me the Android version and the log.
+Also check: Android 12, 13, 14 (and 15/16 if you have them), gesture and 3-button navigation, portrait and landscape,
+a game that hides system bars (immersive mode).
 
 ## Phase 3: what was built
 Package `com.lyricsoverlay.overlay`:
@@ -35,7 +91,7 @@ Package `com.lyricsoverlay.overlay`:
   and otherwise sleeps exactly until the next line's timestamp. Paused = no wake-ups. The view is only touched when the
   visible text changes.
 - `OverlaySettings`/`OverlaySettingsRepository` (SharedPreferences): opacity 30-100%, text size 12-28 sp, width 50-100%
-  of the screen (capped at 560 dp), compact mode (header + current line only), show previous/next, lock position,
+  of the screen (capped at 560 dp), display mode (Minimal / Compact / Full), show previous/next, lock position,
   click-through, position (restored on next start, clamped to the screen). "Reset position" and "Restore defaults".
   The "on/off" state is deliberately NOT stored: the overlay never starts by itself.
 - Settings UI: new "Floating lyrics" card on the main screen (switch, permission help, all settings above).
@@ -43,7 +99,7 @@ Package `com.lyricsoverlay.overlay`:
 ## Controls
 - **Drag**: drag the panel or the pill. The whole window is kept on screen. Position saved when you let go.
 - **Minimize / expand**: header button / tap the pill. **Close**: removes the window and stops the service; Spotify keeps playing.
-- **Lock**: freezes the position (tapping the pill still expands it).
+- **Lock**: freezes the position (tapping the pill still expands it; Minimal/Compact tap still reveals the buttons).
 - **Click-through**: the window ignores all touches so you can use the app/game beneath. Because the window can then not be
   touched, you turn it off from: the notification button "Make interactive" (needs notifications allowed on Android 13+),
   the switch in the app, or by closing the overlay from the notification/app. A toast explains this when you turn it on.
@@ -65,9 +121,8 @@ Package `com.lyricsoverlay.overlay`:
   from the visible settings screen on a tap, which is an allowed context; no receiver, no boot start, `START_NOT_STICKY`.
   If Android still refuses (`ForegroundServiceStartNotAllowedException`), the app shows the error instead of crashing.
   Android 16 foreground-service timeouts apply to `dataSync`/`mediaProcessing`, not to `specialUse`. `targetSdk` stays 34.
-- **Touch pass-through (Android 12+)**: touches that go through a `TYPE_APPLICATION_OVERLAY` window flagged
-  `FLAG_NOT_TOUCHABLE` are dropped by the system unless the window alpha is <= 0.8. Click-through mode therefore caps the
-  window alpha at 0.8 (text and panel look slightly dimmer in that mode). The window is also only as large as its content.
+- **Touch pass-through (Android 12+)**: see "Phase 3.1 changes" item 2. The limit is read from the system, applied to the
+  window alpha, and click-through is refused if it would make the lyrics unreadable.
 - **Things that cannot be worked around**: some apps/screens hide overlays (apps can request "hide overlay windows",
   banking/secure screens, some games with their own fullscreen rendering, system dialogs such as the permission prompt);
   the overlay is then simply not visible there. Some OEM ROMs kill background apps aggressively or add their own
@@ -232,3 +287,11 @@ Check LRCLIB's terms before publishing.
   Console declaration if ever published. In click-through mode the window cannot be touched at all (by design) and its
   alpha is capped at 0.8. Lyrics lines are not word-synced, long lines wrap to at most 3 lines (2 in compact mode).
   Only one overlay window exists; there is no per-app hiding, no tablet-specific layout and no accessibility actions.
+- Phase 3.1: not compiled, not tested, not built; no touchscreen test was performed. Pass-through of joystick, buttons,
+  swipes and multi-touch is therefore unverified. Safe-area insets come from `WindowMetrics` (Android 11+) with a
+  fallback to the system bar sizes on a non-activity context, so on some devices (immersive games, side navigation bars)
+  the margins may be a little too large or small. Minimal/Compact reserve two lyric lines of height so the window does not
+  resize, which costs a little screen space for one-line lyrics. In click-through mode the background and text are
+  limited by Android (about 79% window alpha by default). Tap-to-reveal buttons resize the window briefly. Preset
+  buttons only apply once; there is no per-game profile. A quick-settings tile was not added (the app switch and the
+  notification are the ways out).

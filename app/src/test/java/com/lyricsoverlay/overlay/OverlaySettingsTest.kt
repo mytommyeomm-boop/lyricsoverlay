@@ -12,7 +12,7 @@ class OverlaySettingsTest {
         assertEquals(85, d.opacityPercent)
         assertEquals(16, d.textSizeSp)
         assertEquals(85, d.widthPercent)
-        assertFalse(d.compact)
+        assertEquals(OverlayMode.MINIMAL, d.mode)
         assertTrue(d.showPrevious)
         assertTrue(d.showNext)
         assertFalse(d.locked)
@@ -42,14 +42,14 @@ class OverlaySettingsTest {
         val prefs = FakePrefs()
         val a = OverlaySettingsRepository(prefs)
         a.update {
-            it.copy(opacityPercent = 60, textSizeSp = 22, widthPercent = 70, compact = true, showPrevious = false,
+            it.copy(opacityPercent = 60, textSizeSp = 22, widthPercent = 70, mode = OverlayMode.COMPACT, showPrevious = false,
                 showNext = false, locked = true, clickThrough = true, posX = 120, posY = 340)
         }
         val b = OverlaySettingsRepository(prefs).settings.value
         assertEquals(60, b.opacityPercent)
         assertEquals(22, b.textSizeSp)
         assertEquals(70, b.widthPercent)
-        assertTrue(b.compact)
+        assertEquals(OverlayMode.COMPACT, b.mode)
         assertFalse(b.showPrevious)
         assertFalse(b.showNext)
         assertTrue(b.locked)
@@ -86,9 +86,9 @@ class OverlaySettingsTest {
     @Test fun updateWithTheSameValuesDoesNotWriteAgain() {
         val prefs = FakePrefs()
         val repo = OverlaySettingsRepository(prefs)
-        repo.update { it.copy(compact = true) }
+        repo.update { it.copy(mode = OverlayMode.COMPACT) }
         val writes = prefs.writes
-        repo.update { it.copy(compact = true) }
+        repo.update { it.copy(mode = OverlayMode.COMPACT) }
         assertEquals(writes, prefs.writes)
     }
 
@@ -114,7 +114,7 @@ class OverlaySettingsTest {
     @Test fun restoreDefaultsResetsEverythingIncludingPosition() {
         val prefs = FakePrefs()
         val repo = OverlaySettingsRepository(prefs)
-        repo.update { it.copy(opacityPercent = 50, locked = true, clickThrough = true, compact = true, posX = 1, posY = 2) }
+        repo.update { it.copy(opacityPercent = 50, locked = true, clickThrough = true, mode = OverlayMode.COMPACT, posX = 1, posY = 2) }
         repo.restoreDefaults()
         assertEquals(OverlaySettings.DEFAULT, repo.settings.value)
         assertEquals(OverlaySettings.DEFAULT, OverlaySettingsRepository(prefs).settings.value)
@@ -122,7 +122,7 @@ class OverlaySettingsTest {
 
     @Test fun thereIsNoStoredAutoStartFlag() {
         val prefs = FakePrefs()
-        OverlaySettingsRepository(prefs).update { it.copy(compact = true) }
+        OverlaySettingsRepository(prefs).update { it.copy(mode = OverlayMode.COMPACT) }
         val keys = prefs.ints.keys + prefs.bools.keys
         assertTrue(keys.none { it.contains("enabled") || it.contains("autostart") || it.contains("running") })
     }

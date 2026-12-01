@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -28,8 +29,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Owns the floating window. Started only by an explicit user action (settings screen), never by boot or by the system:
@@ -85,13 +89,15 @@ class OverlayService : Service(), OverlayController.Listener {
             if (existing.show() == OverlayController.ShowResult.ALREADY_SHOWN) OverlayRuntime.markRunning()
             return
         }
-        val h = AndroidOverlayWindowHost(this) { screenBounds() }
+        val limit = { SystemObscuringOpacity.current(this) }
+        val h = AndroidOverlayWindowHost(this, { screenBounds() }, limit)
         val c = OverlayController(
             settings = OverlayRuntime.settings,
             permission = OverlayPermission.system(this),
             host = h,
             screen = { screenBounds() },
             listener = this,
+            systemMaxOpacity = limit,
         )
         host = h
         controller = c
@@ -124,9 +130,16 @@ class OverlayService : Service(), OverlayController.Listener {
         )
         s.launch { presenter.run() }
         s.launch {
-            OverlayRuntime.settings.settings.collect {
+            // conflate + a short pause: dragging a slider in the app produces many values; only the latest is applied,
+            // at most ~20 times per second, so WindowManager is not hammered while a game is running.
+            var lastClickThrough = OverlayRuntime.settings.settings.value.clickThrough
+            OverlayRuntime.settings.settings.conflate().collect {
                 c.onSettingsChanged(it)
-                refreshNotification()
+                if (it.clickThrough != lastClickThrough) {
+                    lastClickThrough = it.clickThrough
+                    refreshNotification()
+                }
+                delay(SETTINGS_APPLY_INTERVAL_MS)
             }
         }
     }
@@ -268,17 +281,47 @@ class OverlayService : Service(), OverlayController.Listener {
             .build()
     }
 
+    /** Screen size, system-bar/cutout insets and the safe margin, so the window stays out of navigation areas. */
     @Suppress("DEPRECATION")
     private fun screenBounds(): ScreenBounds {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.currentWindowMetrics.bounds
-            ScreenBounds(b.width(), b.height())
+        val margin = (OverlayGeometry.SAFE_MARGIN_DP * resources.displayMetrics.density).roundToInt()
+        val w: Int
+        val h: Int
+        var left = 0
+        var top = 0
+        var right = 0
+        var bottom = 0
+        if (Build.VERSION.SDK_INT >= 30) {
+            val metrics = wm.currentWindowMetrics
+            w = metrics.bounds.width()
+            h = metrics.bounds.height()
+            try {
+                val i = metrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                left = i.left
+                top = i.top
+                right = i.right
+                bottom = i.bottom
+            } catch (e: IllegalArgumentException) {
+                // keep zeros, the resource fallback below applies
+            }
         } else {
             val m = DisplayMetrics()
             wm.defaultDisplay.getRealMetrics(m)
-            ScreenBounds(m.widthPixels, m.heightPixels)
+            w = m.widthPixels
+            h = m.heightPixels
         }
+        // A non-activity context may report no insets: fall back to the system's own bar sizes.
+        if (top == 0) top = systemDimen("status_bar_height")
+        if (bottom == 0 && h > w) bottom = systemDimen("navigation_bar_height")
+        return ScreenBounds(w, h, left, top, right, bottom, margin)
+    }
+
+    private fun systemDimen(name: String): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
     }
 
     companion object {
@@ -287,5 +330,6 @@ class OverlayService : Service(), OverlayController.Listener {
         const val ACTION_TOGGLE_CLICK_THROUGH = "com.lyricsoverlay.overlay.TOGGLE_CLICK_THROUGH"
         private const val CHANNEL_ID = "overlay_running"
         private const val NOTIFICATION_ID = 4101
+        private const val SETTINGS_APPLY_INTERVAL_MS = 50L
     }
 }

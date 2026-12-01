@@ -9,13 +9,14 @@ internal class FakePrefs : PrefsBackend {
     val bools = mutableMapOf<String, Boolean>()
     var writes = 0
 
+    override fun contains(key: String) = ints.containsKey(key) || bools.containsKey(key)
     override fun getInt(key: String, default: Int) = ints[key] ?: default
     override fun getBoolean(key: String, default: Boolean) = bools[key] ?: default
     override fun write(ints: Map<String, Int>, bools: Map<String, Boolean>, remove: Set<String>) {
         writes++
         this.ints.putAll(ints)
         this.bools.putAll(bools)
-        remove.forEach { this.ints.remove(it) }
+        remove.forEach { this.ints.remove(it); this.bools.remove(it) }
     }
 }
 
@@ -54,6 +55,8 @@ internal class FakeHost(var size: WindowSize = WindowSize(800, 300)) : OverlayWi
     var failApply = false
     var failMove = false
     var failContent = false
+    var failControls = false
+    val controlsCalls = mutableListOf<Boolean>()
     val applied = mutableListOf<Pair<OverlaySettings, Boolean>>()
     val contents = mutableListOf<OverlayContent>()
     val moves = mutableListOf<IntPoint>()
@@ -96,6 +99,11 @@ internal class FakeHost(var size: WindowSize = WindowSize(800, 300)) : OverlayWi
     override fun moveTo(x: Int, y: Int): Boolean {
         moves += IntPoint(x, y)
         return !failMove
+    }
+
+    override fun setControlsVisible(visible: Boolean): Boolean {
+        controlsCalls += visible
+        return !failControls
     }
 
     override fun windowSize() = size

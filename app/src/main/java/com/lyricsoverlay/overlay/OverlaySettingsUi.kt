@@ -51,11 +51,16 @@ fun OverlayCard() {
     val status by OverlayRuntime.status.collectAsStateWithLifecycle()
     val checker = remember { OverlayPermission.system(ctx) }
 
+    var systemMax by remember { mutableStateOf(SystemObscuringOpacity.current(ctx)) }
+    val passThroughOk = OverlayOpacity.passThroughPossible(systemMax, OverlayWindowParams.OVERLAY_WINDOWS_PER_APP)
+    val opacityInfo = OverlayOpacity.compute(s.opacityPercent, s.clickThrough, systemMax, OverlayWindowParams.OVERLAY_WINDOWS_PER_APP)
+
     var canDraw by remember { mutableStateOf(OverlayPermission.isGranted(checker)) }
     var needsPermission by remember { mutableStateOf(false) }
     var notificationsGranted by remember { mutableStateOf(notificationPermissionGranted(ctx)) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         canDraw = OverlayPermission.isGranted(checker)
+        systemMax = SystemObscuringOpacity.current(ctx)
         notificationsGranted = notificationPermissionGranted(ctx)
         if (canDraw) needsPermission = false // the user must still tap the switch: nothing starts by itself
     }
@@ -120,10 +125,44 @@ fun OverlayCard() {
             }
         }
 
+        Text("Display mode", color = Cyan, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            ModeButton("Minimal", s.mode == OverlayMode.MINIMAL) { repo.update { it.copy(mode = OverlayMode.MINIMAL) } }
+            ModeButton("Compact", s.mode == OverlayMode.COMPACT) { repo.update { it.copy(mode = OverlayMode.COMPACT) } }
+            ModeButton("Full", s.mode == OverlayMode.FULL) { repo.update { it.copy(mode = OverlayMode.FULL) } }
+        }
+        Text(
+            when (s.mode) {
+                OverlayMode.MINIMAL -> "Minimal (recommended for games): the current lyric line only, in the smallest window. " +
+                    "Tap the window to show its buttons for a few seconds."
+                OverlayMode.COMPACT -> "Compact: previous, current (highlighted) and next line plus one small song line. " +
+                    "Tap the window to show its buttons for a few seconds."
+                OverlayMode.FULL -> "Full: song title, artist, several lyric lines and the buttons."
+            },
+            color = Muted, fontSize = 12.sp,
+        )
+
         Text("Appearance", color = Cyan, fontWeight = FontWeight.SemiBold)
-        SliderRow("Window opacity", "${s.opacityPercent}%", s.opacityPercent.toFloat(),
+        SliderRow("Background opacity", "${s.opacityPercent}%", s.opacityPercent.toFloat(),
             OverlaySettings.MIN_OPACITY.toFloat()..OverlaySettings.MAX_OPACITY.toFloat()) { v ->
             repo.update { it.copy(opacityPercent = v.roundToInt()) }
+        }
+        if (s.clickThrough) {
+            Text(
+                "Click-through is on, so Android's touch protection limits how opaque the window may be: " +
+                    "the system maximum is ${(systemMax * 100).roundToInt()}% and the window is kept at " +
+                    "${(opacityInfo.windowAlpha * 100).roundToInt()}% (text included). " +
+                    (if (opacityInfo.limited) "Your background setting of ${s.opacityPercent}% is shown as ${opacityInfo.effectiveBackgroundPercent}%. "
+                    else "Your background setting fits within that limit. ") +
+                    "This limit is a security feature of Android and cannot be turned off.",
+                color = Warn, fontSize = 12.sp,
+            )
+        } else {
+            Text(
+                "With click-through on, Android limits the window opacity to about ${(systemMax * 100).roundToInt()}% " +
+                    "so that touches can pass through.",
+                color = Muted, fontSize = 12.sp,
+            )
         }
         SliderRow("Text size", "${s.textSizeSp} sp", s.textSizeSp.toFloat(),
             OverlaySettings.MIN_TEXT_SIZE.toFloat()..OverlaySettings.MAX_TEXT_SIZE.toFloat()) { v ->
@@ -133,22 +172,49 @@ fun OverlayCard() {
             OverlaySettings.MIN_WIDTH.toFloat()..OverlaySettings.MAX_WIDTH.toFloat()) { v ->
             repo.update { it.copy(widthPercent = v.roundToInt()) }
         }
-        SwitchRow("Compact mode (current line only)", s.compact) { v -> repo.update { it.copy(compact = v) } }
         SwitchRow("Show previous line", s.showPrevious) { v -> repo.update { it.copy(showPrevious = v) } }
         SwitchRow("Show next line", s.showNext) { v -> repo.update { it.copy(showNext = v) } }
 
-        Text("Behaviour", color = Cyan, fontWeight = FontWeight.SemiBold)
+        Text("Position", color = Cyan, fontWeight = FontWeight.SemiBold)
+        Text(
+            "The window never moves by itself while you play. A preset moves it once; you can still drag it afterwards. " +
+                "It always stays inside the screen margins and away from the system bars.",
+            color = Muted, fontSize = 12.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OverlayAnchor.entries.forEach { a ->
+                OutlinedButton(onClick = { repo.update { it.copy(anchor = a, posX = null, posY = null) } }) {
+                    Text(a.name.lowercase().replaceFirstChar { it.uppercase() }, color = Cyan, fontSize = 12.sp)
+                }
+            }
+        }
         SwitchRow("Lock window position", s.locked) { v -> repo.update { it.copy(locked = v) } }
-        SwitchRow("Click-through (touches pass to the app below)", s.clickThrough) { v ->
-            repo.update { it.copy(clickThrough = v) }
+
+        Text("Touch behaviour", color = Cyan, fontWeight = FontWeight.SemiBold)
+        SwitchRow("Click-through (touches go to the game below)", s.clickThrough) { v ->
+            // Never switch it on when Android's limit would make the lyrics unreadable.
+            if (!v || passThroughOk) repo.update { it.copy(clickThrough = v) }
+        }
+        if (!passThroughOk) {
+            Text(
+                "Click-through is not available on this device: its touch protection only allows overlays " +
+                    "that are too faint to read (system maximum ${(systemMax * 100).roundToInt()}%).",
+                color = Bad, fontSize = 12.sp,
+            )
         }
         if (s.clickThrough) {
             Text(
-                "While click-through is on the window cannot be touched. Turn it off here, or with the " +
-                    "\"Make interactive\" button in the notification. Window opacity is also limited to 80% " +
-                    "so Android lets touches through.",
+                "While click-through is on the window cannot be touched at all. Turn it off with the switch above, " +
+                    "or with \"Make interactive\" in the notification.",
                 color = Warn, fontSize = 12.sp,
             )
+            if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted) {
+                Text(
+                    "Notifications are blocked, so the notification button is not visible. Use this switch " +
+                        "(open the Lyrics Overlay app) to return to interactive mode.",
+                    color = Bad, fontSize = 12.sp,
+                )
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -171,6 +237,17 @@ private fun openOverlayPermission(ctx: android.content.Context) {
         } catch (e2: ActivityNotFoundException) {
             Toast.makeText(ctx, "Open Settings > Apps > Lyrics Overlay > Display over other apps", Toast.LENGTH_LONG).show()
         }
+    }
+}
+
+@Composable
+private fun ModeButton(label: String, selected: Boolean, onClick: () -> Unit) {
+    if (selected) {
+        Button(onClick = onClick, colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Color.Black)) {
+            Text(label, fontSize = 13.sp)
+        }
+    } else {
+        OutlinedButton(onClick = onClick) { Text(label, color = Cyan, fontSize = 13.sp) }
     }
 }
 

@@ -5,6 +5,8 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -22,24 +24,35 @@ import kotlin.math.roundToInt
 
 private const val CYAN = 0xFF00E5FF.toInt()
 private const val MUTED = 0xFF8A96A3.toInt()
-private const val PANEL_RGB_R = 11
-private const val PANEL_RGB_G = 15
-private const val PANEL_RGB_B = 20
+private const val PANEL_R = 11
+private const val PANEL_G = 15
+private const val PANEL_B = 20
+private const val CONTROLS_AUTO_HIDE_MS = 5_000L
 
 /**
  * The real floating window: one view added to WindowManager with TYPE_APPLICATION_OVERLAY.
  * Plain Android views (no Compose) keep it light. All WindowManager calls are guarded, so a revoked permission or a
  * dying window produces a `false`/[AttachResult] instead of a crash.
+ *
+ * Touch pass-through (click-through): FLAG_NOT_TOUCHABLE plus a WINDOW alpha (LayoutParams.alpha) that respects the
+ * system's maximum obscuring opacity ([systemMaxOpacity], see [OverlayOpacity]). The window only covers its content
+ * and has FLAG_NOT_TOUCH_MODAL, so touches outside it always reach the app below.
+ *
+ * Performance: the layout is pushed to WindowManager only when width, position, flags or alpha really changed; a
+ * lyric-line change only updates the text views that changed; line heights are constant (min = max lines) so the
+ * window does not resize while lyrics advance.
  */
 class AndroidOverlayWindowHost(
     context: Context,
     private val screen: () -> ScreenBounds,
+    private val systemMaxOpacity: () -> Float = { OverlayOpacity.DEFAULT_SYSTEM_MAX },
 ) : OverlayWindowHost {
 
     private val ctx: Context = context.applicationContext
     private val wm: WindowManager = ctx.getSystemService(WindowManager::class.java)
     private val density = ctx.resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private val handler = Handler(Looper.getMainLooper())
 
     override var interactions: OverlayInteractions? = null
     override var isAttached: Boolean = false
@@ -47,11 +60,17 @@ class AndroidOverlayWindowHost(
 
     private var views: Views? = null
     private var params: WindowManager.LayoutParams? = null
+    private var lastPushed: LayoutKey? = null
     private var settings: OverlaySettings = OverlaySettings.DEFAULT
     private var minimized = false
+    private var controlsVisible = false
     private var content: OverlayContent = OverlayContent.IDLE
     private var lastSize = WindowSize(1, 1)
     private var animationsEnabled = true
+
+    private data class LayoutKey(val x: Int, val y: Int, val width: Int, val flags: Int, val alpha: Float)
+
+    private val hideControls = Runnable { interactions?.onControlsTimeout() }
 
     private fun dp(v: Int): Int = (v * density).roundToInt()
 
@@ -68,6 +87,7 @@ class AndroidOverlayWindowHost(
         this.settings = settings
         this.minimized = minimized
         this.content = content
+        controlsVisible = false
         val v = Views()
         views = v
         v.refresh()
@@ -92,6 +112,7 @@ class AndroidOverlayWindowHost(
         return try {
             wm.addView(v.root, lp)
             isAttached = true
+            lastPushed = keyOf(lp)
             v.root.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
                 if (r - l != oldR - oldL || b - t != oldB - oldT) {
                     // Posted: the controller may move the window, which must not happen inside a layout pass.
@@ -109,6 +130,7 @@ class AndroidOverlayWindowHost(
     }
 
     override fun detach() {
+        handler.removeCallbacks(hideControls)
         val v = views
         if (isAttached && v != null) {
             try {
@@ -121,6 +143,7 @@ class AndroidOverlayWindowHost(
         v?.release()
         views = null
         params = null
+        lastPushed = null
     }
 
     override fun apply(settings: OverlaySettings, minimized: Boolean): Boolean {
@@ -137,7 +160,7 @@ class AndroidOverlayWindowHost(
         val v = views ?: return false
         val old = this.content
         this.content = content
-        v.refresh()
+        v.bindContent(old)
         val advanced = old.isLyrics && content.isLyrics && old.title == content.title && old.current != content.current
         if (advanced && animationsEnabled && !minimized) v.animateAdvance()
         return true
@@ -151,6 +174,15 @@ class AndroidOverlayWindowHost(
         return pushLayout(v, lp)
     }
 
+    override fun setControlsVisible(visible: Boolean): Boolean {
+        val v = views ?: return false
+        controlsVisible = visible
+        handler.removeCallbacks(hideControls)
+        if (visible) handler.postDelayed(hideControls, CONTROLS_AUTO_HIDE_MS)
+        v.applyVisibility()
+        return true
+    }
+
     override fun windowSize(): WindowSize {
         val v = views
         if (isAttached && v != null && v.root.width > 0 && v.root.height > 0) {
@@ -161,17 +193,29 @@ class AndroidOverlayWindowHost(
 
     // ---------- helpers ----------
 
+    private fun opacity(): OverlayOpacity.Result =
+        OverlayOpacity.compute(
+            settings.opacityPercent, settings.clickThrough, systemMaxOpacity(), OverlayWindowParams.OVERLAY_WINDOWS_PER_APP,
+        )
+
     private fun applyParams(lp: WindowManager.LayoutParams) {
         lp.width = if (minimized) WindowManager.LayoutParams.WRAP_CONTENT
-        else OverlayGeometry.expandedWidthPx(screen().width, settings.widthPercent, density)
+        else OverlayGeometry.modeWidthPx(settings.mode, screen().safeWidth, settings.widthPercent, density)
         lp.flags = OverlayWindowParams.flags(settings.clickThrough)
-        lp.alpha = OverlayWindowParams.windowAlpha(settings.clickThrough)
+        // The WINDOW alpha is what Android's untrusted-touch check uses; view alpha would not count.
+        lp.alpha = opacity().windowAlpha
     }
 
+    private fun keyOf(lp: WindowManager.LayoutParams) = LayoutKey(lp.x, lp.y, lp.width, lp.flags, lp.alpha)
+
+    /** Talks to WindowManager only if something that matters changed since the last push. */
     private fun pushLayout(v: Views, lp: WindowManager.LayoutParams): Boolean {
         if (!isAttached) return true
+        val key = keyOf(lp)
+        if (key == lastPushed) return true
         return try {
             wm.updateViewLayout(v.root, lp)
+            lastPushed = key
             true
         } catch (e: RuntimeException) {
             false
@@ -181,11 +225,11 @@ class AndroidOverlayWindowHost(
     private fun measure(v: Views, lp: WindowManager.LayoutParams): WindowSize {
         val b = screen()
         val wSpec = if (lp.width == WindowManager.LayoutParams.WRAP_CONTENT) {
-            View.MeasureSpec.makeMeasureSpec(b.width, View.MeasureSpec.AT_MOST)
+            View.MeasureSpec.makeMeasureSpec(b.safeWidth, View.MeasureSpec.AT_MOST)
         } else {
             View.MeasureSpec.makeMeasureSpec(lp.width, View.MeasureSpec.EXACTLY)
         }
-        v.root.measure(wSpec, View.MeasureSpec.makeMeasureSpec(b.height, View.MeasureSpec.AT_MOST))
+        v.root.measure(wSpec, View.MeasureSpec.makeMeasureSpec(b.safeHeight, View.MeasureSpec.AT_MOST))
         return WindowSize(v.root.measuredWidth.coerceAtLeast(1), v.root.measuredHeight.coerceAtLeast(1))
     }
 
@@ -195,14 +239,20 @@ class AndroidOverlayWindowHost(
         val root = FrameLayout(ctx)
         val panel = LinearLayout(ctx)
         val pill = LinearLayout(ctx)
+        private val header = LinearLayout(ctx)
+        private val titles = LinearLayout(ctx)
+        private val buttonRow = LinearLayout(ctx)
 
         private val titleView = text(MUTED, Typeface.DEFAULT_BOLD)
         private val artistView = text(CYAN, Typeface.DEFAULT)
+        private val prev2View = text(MUTED, Typeface.DEFAULT)
         private val prevView = text(MUTED, Typeface.DEFAULT)
         private val currentView = text(CYAN, Typeface.DEFAULT_BOLD)
         private val nextView = text(MUTED, Typeface.DEFAULT)
+        private val next2View = text(MUTED, Typeface.DEFAULT)
         val lyricColumn = LinearLayout(ctx)
         private val pillText = text(Color.WHITE, Typeface.DEFAULT_BOLD)
+        private val allTexts = listOf(titleView, artistView, prev2View, prevView, currentView, nextView, next2View, pillText)
 
         private val btnMinimize = icon(R.drawable.ic_minimize, "Minimize") { interactions?.onMinimizeClicked() }
         private val btnLock = icon(R.drawable.ic_lock_open, "Lock position") { interactions?.onLockClicked() }
@@ -214,32 +264,25 @@ class AndroidOverlayWindowHost(
         private val pillBg = GradientDrawable()
 
         init {
-            val titles = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(titleView)
-                addView(artistView)
-            }
-            val header = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(titles, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(btnPass)
-                addView(btnLock)
-                addView(btnMinimize)
-                addView(btnClose)
-            }
+            titles.orientation = LinearLayout.VERTICAL
+            titles.addView(titleView)
+            titles.addView(artistView)
+            buttonRow.orientation = LinearLayout.HORIZONTAL
+            listOf(btnPass, btnLock, btnMinimize, btnClose).forEach { buttonRow.addView(it) }
+            header.orientation = LinearLayout.HORIZONTAL
+            header.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            header.addView(titles, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            header.addView(buttonRow)
+
             lyricColumn.orientation = LinearLayout.VERTICAL
-            lyricColumn.addView(prevView)
-            lyricColumn.addView(currentView)
-            lyricColumn.addView(nextView)
+            listOf(prev2View, prevView, currentView, nextView, next2View).forEach { lyricColumn.addView(it) }
+            val pad = dp(2)
+            currentView.setPadding(0, dp(4), 0, dp(4))
+            listOf(prev2View, prevView, nextView, next2View).forEach { it.setPadding(0, pad, 0, pad) }
+
             panel.orientation = LinearLayout.VERTICAL
-            panel.setPadding(dp(14), dp(10), dp(8), dp(12))
             panel.addView(header)
             panel.addView(lyricColumn)
-            val pad = dp(2)
-            currentView.setPadding(0, dp(6), 0, dp(6))
-            prevView.setPadding(0, pad, 0, pad)
-            nextView.setPadding(0, pad, 0, pad)
 
             val note = ImageView(ctx).apply {
                 setImageResource(R.drawable.ic_note)
@@ -253,13 +296,8 @@ class AndroidOverlayWindowHost(
             pillText.setPadding(dp(8), 0, 0, 0)
             pill.addView(pillText)
 
-            panelBg.cornerRadius = dp(18).toFloat()
-            panelBg.setStroke(dp(1), 0x4400E5FF)
-            pillBg.cornerRadius = dp(24).toFloat()
-            pillBg.setStroke(dp(1), 0x4400E5FF)
             panel.background = panelBg
             pill.background = pillBg
-
             panel.setOnTouchListener(drag)
             pill.setOnTouchListener(drag)
             root.addView(panel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
@@ -269,7 +307,6 @@ class AndroidOverlayWindowHost(
         private fun text(color: Int, face: Typeface): TextView = TextView(ctx).apply {
             setTextColor(color)
             typeface = face
-            setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), 0xCC000000.toInt()) // readable over bright backgrounds
             includeFontPadding = false
             ellipsize = TextUtils.TruncateAt.END
             maxLines = 1
@@ -285,52 +322,120 @@ class AndroidOverlayWindowHost(
             setOnClickListener { onClick() }
         }
 
+        private fun setIfChanged(tv: TextView, value: String) {
+            if (tv.text.toString() != value) tv.text = value
+        }
+
+        /** Full restyle: only called when the settings (or minimized state) change, never per lyric line. */
         fun refresh() {
             val s = settings
-            val c = content
             val sizes = OverlayTextSizes.from(s.textSizeSp)
+            val mode = s.mode
+            val op = opacity()
 
             panel.visibility = if (minimized) View.GONE else View.VISIBLE
             pill.visibility = if (minimized) View.VISIBLE else View.GONE
 
-            val panelAlpha = (s.opacityPercent * 255 / 100).coerceIn(0, 255)
-            panelBg.setColor(Color.argb(panelAlpha, PANEL_RGB_R, PANEL_RGB_G, PANEL_RGB_B))
-            pillBg.setColor(Color.argb(panelAlpha, PANEL_RGB_R, PANEL_RGB_G, PANEL_RGB_B))
+            val argb = Color.argb((op.backgroundAlpha * 255f).roundToInt().coerceIn(0, 255), PANEL_R, PANEL_G, PANEL_B)
+            panelBg.setColor(argb)
+            pillBg.setColor(argb)
+            val (radius, strokeDp) = when (mode) {
+                OverlayMode.MINIMAL -> 12 to 0
+                OverlayMode.COMPACT -> 16 to 1
+                OverlayMode.FULL -> 18 to 1
+            }
+            panelBg.cornerRadius = dp(radius).toFloat()
+            pillBg.cornerRadius = dp(24).toFloat()
+            panelBg.setStroke(dp(strokeDp), if (strokeDp == 0) Color.TRANSPARENT else 0x4400E5FF)
+            pillBg.setStroke(dp(1), 0x4400E5FF)
+            when (mode) {
+                OverlayMode.MINIMAL -> panel.setPadding(dp(10), dp(6), dp(10), dp(6))
+                OverlayMode.COMPACT -> panel.setPadding(dp(12), dp(8), dp(10), dp(10))
+                OverlayMode.FULL -> panel.setPadding(dp(14), dp(10), dp(8), dp(12))
+            }
 
-            titleView.textSize = sizes.title
+            // Readability: a darker, wider shadow in click-through mode, where the window alpha is capped.
+            val shadow = if (s.clickThrough) dp(4) else dp(3)
+            allTexts.forEach { it.setShadowLayer(shadow.toFloat(), 0f, dp(1).toFloat(), 0xE6000000.toInt()) }
+
+            titleView.textSize = if (mode == OverlayMode.COMPACT) sizes.artist else sizes.title
             artistView.textSize = sizes.artist
             prevView.textSize = sizes.side
             nextView.textSize = sizes.side
+            prev2View.textSize = sizes.side
+            next2View.textSize = sizes.side
             currentView.textSize = sizes.current
             pillText.textSize = sizes.title
 
-            titleView.text = c.title
-            artistView.text = c.artist
-            artistView.visibility = if (s.compact || c.artist.isBlank()) View.GONE else View.VISIBLE
-            currentView.text = c.current
-            currentView.maxLines = if (s.compact) 2 else 3
-            currentView.setTextColor(if (c.isLyrics) CYAN else Color.WHITE)
-            // While lyrics are shown the side lines keep their space (even when empty), so the window does not jump.
-            prevView.text = c.previous.orEmpty()
-            nextView.text = c.next.orEmpty()
-            prevView.visibility = if (c.isLyrics && s.showPrevious && !s.compact) View.VISIBLE else View.GONE
-            nextView.visibility = if (c.isLyrics && s.showNext && !s.compact) View.VISIBLE else View.GONE
-            pillText.text = c.title
+            // Constant line counts: the window height does not change while lyrics advance.
+            val lines = if (mode == OverlayMode.FULL) 3 else 2
+            currentView.maxLines = lines
+            currentView.minLines = if (mode == OverlayMode.FULL) 2 else lines
 
             btnLock.setImageResource(if (s.locked) R.drawable.ic_lock else R.drawable.ic_lock_open)
             btnLock.setColorFilter(if (s.locked) CYAN else MUTED)
             btnPass.setColorFilter(if (s.clickThrough) CYAN else MUTED)
+
+            bindTexts()
+            applyVisibility()
         }
 
+        private fun bindTexts() {
+            val c = content
+            val titleText = when {
+                settings.mode == OverlayMode.COMPACT && c.artist.isNotBlank() -> "${c.title} \u00B7 ${c.artist}"
+                else -> c.title
+            }
+            setIfChanged(titleView, titleText)
+            setIfChanged(artistView, c.artist)
+            setIfChanged(prev2View, c.previous2.orEmpty())
+            setIfChanged(prevView, c.previous.orEmpty())
+            setIfChanged(currentView, c.current)
+            setIfChanged(nextView, c.next.orEmpty())
+            setIfChanged(next2View, c.next2.orEmpty())
+            setIfChanged(pillText, c.title)
+            currentView.setTextColor(if (c.isLyrics) CYAN else Color.WHITE)
+        }
+
+        /** A new lyric line: only the text views whose text changed are touched. */
+        fun bindContent(old: OverlayContent) {
+            val c = content
+            bindTexts()
+            if (old.isLyrics != c.isLyrics || old.artist.isBlank() != c.artist.isBlank()) applyVisibility()
+        }
+
+        /** Which parts are visible for the current mode, controls state and content. */
+        fun applyVisibility() {
+            val s = settings
+            val c = content
+            val full = s.mode == OverlayMode.FULL
+            val minimal = s.mode == OverlayMode.MINIMAL
+            val showTitles = !minimal
+            val showButtons = !s.clickThrough && (full || controlsVisible)
+            titles.visibility = if (showTitles) View.VISIBLE else View.GONE
+            artistView.visibility = if (full && c.artist.isNotBlank()) View.VISIBLE else View.GONE
+            buttonRow.visibility = if (showButtons) View.VISIBLE else View.GONE
+            header.visibility = if (showTitles || showButtons) View.VISIBLE else View.GONE
+            // While lyrics are shown the side lines keep their space (even when empty), so the window does not jump.
+            val lyrics = c.isLyrics
+            prevView.visibility = if (lyrics && !minimal && s.showPrevious) View.VISIBLE else View.GONE
+            nextView.visibility = if (lyrics && !minimal && s.showNext) View.VISIBLE else View.GONE
+            prev2View.visibility = if (lyrics && full && s.showPrevious) View.VISIBLE else View.GONE
+            next2View.visibility = if (lyrics && full && s.showNext) View.VISIBLE else View.GONE
+        }
+
+        /** Short slide + fade on a hardware layer: cheap, and skipped entirely under memory pressure. */
         fun animateAdvance() {
+            val distance = if (settings.mode == OverlayMode.MINIMAL) dp(6) else dp(10)
             lyricColumn.animate().cancel()
-            lyricColumn.translationY = dp(10).toFloat()
+            lyricColumn.translationY = distance.toFloat()
             lyricColumn.alpha = 0.35f
             lyricColumn.animate()
                 .translationY(0f)
                 .alpha(1f)
-                .setDuration(220)
+                .setDuration(if (settings.mode == OverlayMode.MINIMAL) 150 else 220)
                 .setInterpolator(DecelerateInterpolator())
+                .withLayer()
                 .start()
         }
 
@@ -370,9 +475,9 @@ class AndroidOverlayWindowHost(
                     }
                     MotionEvent.ACTION_UP -> {
                         if (active) interactions?.onDragEnd()
-                        if (!moved && view === pill) {
+                        if (!moved) {
                             view.performClick()
-                            interactions?.onExpandClicked()
+                            if (view === pill) interactions?.onExpandClicked() else interactions?.onTapped()
                         }
                         active = false
                         return true

@@ -22,6 +22,9 @@ data class OverlayContent(
     val current: String,
     val next: String?,
     val isLyrics: Boolean,
+    /** Two lines before / after the current one; only the FULL mode shows them. */
+    val previous2: String? = null,
+    val next2: String? = null,
 ) {
     companion object {
         val IDLE = OverlayContent("Lyrics Overlay", "", null, "Play a song on Spotify", null, false)
@@ -64,6 +67,8 @@ object OverlayContentBuilder {
                             current = if (index >= 0) text(index).orEmpty() else NOTE,
                             next = text(index + 1),
                             isLyrics = true,
+                            previous2 = if (index >= 2) text(index - 2) else null,
+                            next2 = text(index + 2),
                         )
                     }
                     d.plain != null -> status("These lyrics have no timestamps, so they cannot be shown in sync. Open the app to read them.")

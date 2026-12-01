@@ -460,12 +460,12 @@ class OverlayControllerTest {
     @Test fun lookChangesAreAppliedToTheWindow() {
         val r = ControllerRig()
         r.controller.show()
-        r.repo.update { it.copy(opacityPercent = 50, textSizeSp = 20, compact = true, showNext = false) }
+        r.repo.update { it.copy(opacityPercent = 50, textSizeSp = 20, mode = OverlayMode.COMPACT, showNext = false) }
         r.controller.onSettingsChanged(r.repo.settings.value)
         val applied = r.host.applied.last().first
         assertEquals(50, applied.opacityPercent)
         assertEquals(20, applied.textSizeSp)
-        assertTrue(applied.compact)
+        assertEquals(OverlayMode.COMPACT, applied.mode)
         assertFalse(applied.showNext)
     }
 

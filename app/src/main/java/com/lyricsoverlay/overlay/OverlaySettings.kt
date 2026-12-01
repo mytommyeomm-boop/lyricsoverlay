@@ -5,6 +5,30 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Phase 3.1 display modes. MINIMAL is the recommended one for games. */
+enum class OverlayMode(val code: Int) {
+    /** Current lyric line only, smallest window and background. */
+    MINIMAL(0),
+    /** Previous, current (highlighted) and next line plus one small song line. */
+    COMPACT(1),
+    /** Title, artist, several lyric lines and the controls. */
+    FULL(2);
+
+    companion object {
+        val DEFAULT = MINIMAL
+        fun fromCode(code: Int): OverlayMode = entries.firstOrNull { it.code == code } ?: DEFAULT
+    }
+}
+
+/** One-shot position presets. A pending anchor is resolved to coordinates by the controller, then cleared. */
+enum class OverlayAnchor(val code: Int) {
+    TOP(0), BOTTOM(1), LEFT(2), RIGHT(3);
+
+    companion object {
+        fun fromCode(code: Int): OverlayAnchor? = entries.firstOrNull { it.code == code }
+    }
+}
+
 /**
  * Everything the user can configure for the floating window. Plain data; [sanitized] keeps every value in its
  * allowed range, so a corrupt preference file can never produce an unusable window.
@@ -13,23 +37,24 @@ import kotlinx.coroutines.flow.asStateFlow
  * restored automatically (no start after boot or after the app restarts).
  */
 data class OverlaySettings(
-    /** Opacity of the dark panel (the text stays fully opaque). */
+    /** Requested opacity of the dark panel. Click-through can limit what is actually possible (OverlayOpacity). */
     val opacityPercent: Int = DEFAULT_OPACITY,
     val textSizeSp: Int = DEFAULT_TEXT_SIZE,
     /** Width of the expanded window as a percentage of the screen width (also capped, see OverlayGeometry). */
     val widthPercent: Int = DEFAULT_WIDTH,
-    /** Compact: one header line and the current lyric line only. */
-    val compact: Boolean = false,
+    val mode: OverlayMode = OverlayMode.DEFAULT,
     val showPrevious: Boolean = true,
     val showNext: Boolean = true,
     val locked: Boolean = false,
     val clickThrough: Boolean = false,
     val posX: Int? = null,
     val posY: Int? = null,
+    /** A preset the user asked for that has not been turned into coordinates yet. */
+    val anchor: OverlayAnchor? = null,
 ) {
     val position: IntPoint? get() = if (posX != null && posY != null) IntPoint(posX, posY) else null
 
-    fun withoutPosition(): OverlaySettings = copy(posX = null, posY = null)
+    fun withoutPosition(): OverlaySettings = copy(posX = null, posY = null, anchor = null)
 
     fun sanitized(): OverlaySettings {
         val hasBoth = posX != null && posY != null
@@ -59,12 +84,15 @@ data class OverlaySettings(
 
 /** Minimal key-value storage so the load/save logic can be tested without Android. */
 interface PrefsBackend {
+    fun contains(key: String): Boolean
     fun getInt(key: String, default: Int): Int
     fun getBoolean(key: String, default: Boolean): Boolean
     fun write(ints: Map<String, Int>, bools: Map<String, Boolean>, remove: Set<String>)
 }
 
 class SharedPrefsBackend(private val prefs: SharedPreferences) : PrefsBackend {
+    override fun contains(key: String): Boolean = prefs.contains(key)
+
     override fun getInt(key: String, default: Int): Int =
         try {
             prefs.getInt(key, default)
@@ -92,7 +120,10 @@ object OverlaySettingsCodec {
     const val K_OPACITY = "opacity"
     const val K_TEXT_SIZE = "text_size"
     const val K_WIDTH = "width"
+    /** Phase 3 key, read once for migration and removed on the next save. */
     const val K_COMPACT = "compact"
+    const val K_MODE = "mode"
+    const val K_ANCHOR = "anchor"
     const val K_SHOW_PREV = "show_prev"
     const val K_SHOW_NEXT = "show_next"
     const val K_LOCKED = "locked"
@@ -108,14 +139,27 @@ object OverlaySettingsCodec {
             opacityPercent = b.getInt(K_OPACITY, d.opacityPercent),
             textSizeSp = b.getInt(K_TEXT_SIZE, d.textSizeSp),
             widthPercent = b.getInt(K_WIDTH, d.widthPercent),
-            compact = b.getBoolean(K_COMPACT, d.compact),
+            mode = loadMode(b),
             showPrevious = b.getBoolean(K_SHOW_PREV, d.showPrevious),
             showNext = b.getBoolean(K_SHOW_NEXT, d.showNext),
             locked = b.getBoolean(K_LOCKED, d.locked),
             clickThrough = b.getBoolean(K_CLICK_THROUGH, d.clickThrough),
             posX = if (hasPos) b.getInt(K_POS_X, 0) else null,
             posY = if (hasPos) b.getInt(K_POS_Y, 0) else null,
+            anchor = OverlayAnchor.fromCode(b.getInt(K_ANCHOR, -1)),
         ).sanitized()
+    }
+
+    /**
+     * Phase 3 stored a "compact" flag (header + current line) and defaulted to the full layout. Anyone who saved
+     * settings in Phase 3 keeps the closest equivalent (compact -> MINIMAL, otherwise FULL). A fresh install, or an
+     * install that never saved anything, gets MINIMAL, the recommended mode for games.
+     */
+    private fun loadMode(b: PrefsBackend): OverlayMode {
+        if (b.contains(K_MODE)) return OverlayMode.fromCode(b.getInt(K_MODE, OverlayMode.DEFAULT.code))
+        val savedBefore = b.contains(K_OPACITY) || b.contains(K_COMPACT) || b.contains(K_HAS_POS)
+        if (!savedBefore) return OverlayMode.DEFAULT
+        return if (b.getBoolean(K_COMPACT, false)) OverlayMode.MINIMAL else OverlayMode.FULL
     }
 
     fun save(b: PrefsBackend, s: OverlaySettings) {
@@ -123,15 +167,16 @@ object OverlaySettingsCodec {
             K_OPACITY to s.opacityPercent,
             K_TEXT_SIZE to s.textSizeSp,
             K_WIDTH to s.widthPercent,
+            K_MODE to s.mode.code,
+            K_ANCHOR to (s.anchor?.code ?: -1),
         )
         val bools = mutableMapOf(
-            K_COMPACT to s.compact,
             K_SHOW_PREV to s.showPrevious,
             K_SHOW_NEXT to s.showNext,
             K_LOCKED to s.locked,
             K_CLICK_THROUGH to s.clickThrough,
         )
-        val remove = mutableSetOf<String>()
+        val remove = mutableSetOf(K_COMPACT)
         val p = s.position
         if (p != null) {
             ints[K_POS_X] = p.x

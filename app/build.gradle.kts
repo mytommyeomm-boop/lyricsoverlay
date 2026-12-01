@@ -23,8 +23,8 @@ android {
         applicationId = "com.lyricsoverlay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.3.0-phase3"
+        versionCode = 6
+        versionName = "0.3.1-phase3.1"
         buildConfigField("String", "PROJECT_URL", "\"$projectUrl\"")
     }
 
