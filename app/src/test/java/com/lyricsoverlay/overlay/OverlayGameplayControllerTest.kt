@@ -347,9 +347,9 @@ class OverlayGameplayControllerTest {
         r.repo.update { it.copy(anchor = OverlayAnchor.TOP) }
         r.controller.onSettingsChanged(r.repo.settings.value)
         assertTrue(r.controller.onDragStart())
-        r.controller.onDragTo(300, 400)
+        r.controller.onDragTo(200, 400)
         r.controller.onDragEnd()
-        assertEquals(IntPoint(300, 400), r.repo.settings.value.position)
+        assertEquals(IntPoint(200, 400), r.repo.settings.value.position)
     }
 
     @Test fun draggingIsKeptInsideTheSafeMargins() {
