@@ -52,7 +52,7 @@ class FileLyricsCache(
 
     override fun get(q: TrackQuery): CacheEntry? = synchronized(this) {
         val key = keyOf(q)
-        val versions = memory[key] ?: readFile(key)?.also { memory[key] = it } ?: return null
+        val versions = memory[key] ?: readFile(key)?.also { memory[key] = it } ?: return@synchronized null
         val now = clock()
         val live = versions.filter { isFresh(it, now) }
         if (live.size != versions.size) store(key, live)
