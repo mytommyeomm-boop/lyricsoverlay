@@ -30,7 +30,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -130,10 +129,10 @@ class OverlayService : Service(), OverlayController.Listener {
         )
         s.launch { presenter.run() }
         s.launch {
-            // conflate + a short pause: dragging a slider in the app produces many values; only the latest is applied,
+            // the StateFlow only keeps the latest value (it is already conflated) + a short pause: dragging a slider in the app produces many values; only the latest is applied,
             // at most ~20 times per second, so WindowManager is not hammered while a game is running.
             var lastClickThrough = OverlayRuntime.settings.settings.value.clickThrough
-            OverlayRuntime.settings.settings.conflate().collect {
+            OverlayRuntime.settings.settings.collect {
                 c.onSettingsChanged(it)
                 if (it.clickThrough != lastClickThrough) {
                     lastClickThrough = it.clickThrough

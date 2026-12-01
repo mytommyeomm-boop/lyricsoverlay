@@ -47,7 +47,7 @@ class OverlayPhase31StaticChecksTest {
 
     @Test fun settingsEventsAreConflatedBeforeTheyReachWindowManager() {
         val service = src("OverlayService.kt")
-        assertTrue(service.contains("conflate()"))
+        assertTrue(service.contains("OverlayRuntime.settings.settings.collect"))
         assertTrue(service.contains("SETTINGS_APPLY_INTERVAL_MS"))
     }
 
